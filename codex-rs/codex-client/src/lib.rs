@@ -12,6 +12,7 @@ mod transport;
 pub use crate::chatgpt_cloudflare_cookies::with_chatgpt_cloudflare_cookie_store;
 pub use crate::chatgpt_hosts::is_allowed_chatgpt_host;
 pub use crate::custom_ca::BuildCustomCaTransportError;
+pub use crate::custom_ca::build_reqwest_0_13_client_with_custom_ca;
 /// Test-only subprocess hook for custom CA coverage.
 ///
 /// This stays public only so the `custom_ca_probe` binary target can reuse the shared helper. It

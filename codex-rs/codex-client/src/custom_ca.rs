@@ -112,6 +112,20 @@ pub enum BuildCustomCaTransportError {
         source: reqwest::Error,
     },
 
+    /// One parsed certificate block could not be registered with a reqwest 0.13 client builder.
+    #[error(
+        "Failed to parse certificate #{certificate_index} from {} selected by {}: {source}. {hint}",
+        path.display(),
+        source_env,
+        hint = CA_CERT_HINT
+    )]
+    RegisterCertificateReqwest013 {
+        source_env: &'static str,
+        path: PathBuf,
+        certificate_index: usize,
+        source: reqwest_0_13::Error,
+    },
+
     /// Reqwest rejected the final client configuration after a custom CA bundle was loaded.
     #[error(
         "Failed to build HTTP client while using CA bundle from {} ({}): {source}",
@@ -125,9 +139,26 @@ pub enum BuildCustomCaTransportError {
         source: reqwest::Error,
     },
 
+    /// Reqwest 0.13 rejected the final client configuration after a custom CA bundle was loaded.
+    #[error(
+        "Failed to build HTTP client while using CA bundle from {} ({}): {source}",
+        source_env,
+        path.display()
+    )]
+    BuildReqwest013ClientWithCustomCa {
+        source_env: &'static str,
+        path: PathBuf,
+        #[source]
+        source: reqwest_0_13::Error,
+    },
+
     /// Reqwest rejected the final client configuration while using only system roots.
     #[error("Failed to build HTTP client while using system root certificates: {0}")]
     BuildClientWithSystemRoots(#[source] reqwest::Error),
+
+    /// Reqwest 0.13 rejected the final client configuration while using only system roots.
+    #[error("Failed to build HTTP client while using system root certificates: {0}")]
+    BuildReqwest013ClientWithSystemRoots(#[source] reqwest_0_13::Error),
 
     /// One parsed certificate block could not be registered with the websocket TLS root store.
     #[error(
@@ -152,11 +183,16 @@ impl From<BuildCustomCaTransportError> for io::Error {
             }
             BuildCustomCaTransportError::InvalidCaFile { .. }
             | BuildCustomCaTransportError::RegisterCertificate { .. }
+            | BuildCustomCaTransportError::RegisterCertificateReqwest013 { .. }
             | BuildCustomCaTransportError::RegisterRustlsCertificate { .. } => {
                 io::Error::new(io::ErrorKind::InvalidData, error)
             }
             BuildCustomCaTransportError::BuildClientWithCustomCa { .. }
-            | BuildCustomCaTransportError::BuildClientWithSystemRoots(_) => io::Error::other(error),
+            | BuildCustomCaTransportError::BuildReqwest013ClientWithCustomCa { .. }
+            | BuildCustomCaTransportError::BuildClientWithSystemRoots(_)
+            | BuildCustomCaTransportError::BuildReqwest013ClientWithSystemRoots(_) => {
+                io::Error::other(error)
+            }
         }
     }
 }
@@ -180,6 +216,17 @@ pub fn build_reqwest_client_with_custom_ca(
     builder: reqwest::ClientBuilder,
 ) -> Result<reqwest::Client, BuildCustomCaTransportError> {
     build_reqwest_client_with_env(&ProcessEnv, builder)
+}
+
+/// Builds a reqwest 0.13 client that honors Codex custom CA environment variables.
+///
+/// This exists for crates that must use reqwest 0.13 because one of their public dependencies
+/// exposes reqwest types. Keep new ordinary Codex HTTP clients on
+/// [`build_reqwest_client_with_custom_ca`] until the workspace migrates to reqwest 0.13.
+pub fn build_reqwest_0_13_client_with_custom_ca(
+    builder: reqwest_0_13::ClientBuilder,
+) -> Result<reqwest_0_13::Client, BuildCustomCaTransportError> {
+    build_reqwest_0_13_client_with_env(&ProcessEnv, builder)
 }
 
 /// Builds a rustls client config when a Codex custom CA bundle is configured.
@@ -338,6 +385,80 @@ fn build_reqwest_client_with_env(
             Err(BuildCustomCaTransportError::BuildClientWithSystemRoots(
                 source,
             ))
+        }
+    }
+}
+
+fn build_reqwest_0_13_client_with_env(
+    env_source: &dyn EnvSource,
+    mut builder: reqwest_0_13::ClientBuilder,
+) -> Result<reqwest_0_13::Client, BuildCustomCaTransportError> {
+    if let Some(bundle) = env_source.configured_ca_bundle() {
+        ensure_rustls_crypto_provider();
+        info!(
+            source_env = bundle.source_env,
+            ca_path = %bundle.path.display(),
+            "building HTTP client with rustls backend for custom CA bundle"
+        );
+        builder = builder.use_rustls_tls();
+
+        let certificates = bundle.load_certificates()?;
+
+        for (idx, cert) in certificates.iter().enumerate() {
+            let certificate = match reqwest_0_13::Certificate::from_der(cert.as_ref()) {
+                Ok(certificate) => certificate,
+                Err(source) => {
+                    warn!(
+                        source_env = bundle.source_env,
+                        ca_path = %bundle.path.display(),
+                        certificate_index = idx + 1,
+                        error = %source,
+                        "failed to register CA certificate"
+                    );
+                    return Err(BuildCustomCaTransportError::RegisterCertificateReqwest013 {
+                        source_env: bundle.source_env,
+                        path: bundle.path.clone(),
+                        certificate_index: idx + 1,
+                        source,
+                    });
+                }
+            };
+            builder = builder.add_root_certificate(certificate);
+        }
+        return match builder.build() {
+            Ok(client) => Ok(client),
+            Err(source) => {
+                warn!(
+                    source_env = bundle.source_env,
+                    ca_path = %bundle.path.display(),
+                    error = %source,
+                    "failed to build client after loading custom CA bundle"
+                );
+                Err(
+                    BuildCustomCaTransportError::BuildReqwest013ClientWithCustomCa {
+                        source_env: bundle.source_env,
+                        path: bundle.path.clone(),
+                        source,
+                    },
+                )
+            }
+        };
+    }
+
+    info!(
+        codex_ca_certificate_configured = false,
+        ssl_cert_file_configured = false,
+        "using system root certificates because no CA override environment variable was selected"
+    );
+
+    match builder.build() {
+        Ok(client) => Ok(client),
+        Err(source) => {
+            warn!(
+                error = %source,
+                "failed to build client while using system root certificates"
+            );
+            Err(BuildCustomCaTransportError::BuildReqwest013ClientWithSystemRoots(source))
         }
     }
 }
@@ -701,6 +822,7 @@ mod tests {
     use super::CODEX_CA_CERT_ENV;
     use super::EnvSource;
     use super::SSL_CERT_FILE_ENV;
+    use super::build_reqwest_0_13_client_with_env;
     use super::maybe_build_rustls_client_config_with_env;
 
     const TEST_CERT: &str = include_str!("../tests/fixtures/test-ca.pem");
@@ -788,6 +910,21 @@ mod tests {
         let env = map_env(&[(CODEX_CA_CERT_ENV, cert_path.to_string_lossy().as_ref())]);
 
         let error = maybe_build_rustls_client_config_with_env(&env).expect_err("invalid CA");
+
+        assert!(matches!(
+            error,
+            BuildCustomCaTransportError::InvalidCaFile { .. }
+        ));
+    }
+
+    #[test]
+    fn reqwest_0_13_client_reports_invalid_ca_file() {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let cert_path = write_cert_file(&temp_dir, "empty.pem", "");
+        let env = map_env(&[(CODEX_CA_CERT_ENV, cert_path.to_string_lossy().as_ref())]);
+
+        let error = build_reqwest_0_13_client_with_env(&env, reqwest_0_13::Client::builder())
+            .expect_err("invalid CA");
 
         assert!(matches!(
             error,
